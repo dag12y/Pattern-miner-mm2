@@ -32,6 +32,12 @@ class InputTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 list(API["expressions"]([text]))
 
+    def test_symbol_boundaries_match_mork(self):
+        # Only a semicolon at a token boundary starts a comment.
+        text = ['(P a;b\n', ' "quoted; value") ; trailing comment\n']
+        self.assertEqual(list(API["expressions"](text)), [("P", "a;b", '"quoted; value"')])
+        self.assertEqual(list(API["expressions"](['(P A"B")'])), [("P", 'A"B"')])
+
     def test_invalid_dataset_forms(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "bad.metta"
@@ -208,6 +214,19 @@ if os.environ.get('FAIL'):
         del self.env["DUMP"]
         self.assertEqual(self.invoke().returncode, 3)
 
+    def test_equal_support_cannot_hide_mismatched_patterns(self):
+        identifier = "((Inheritance (var 0) man) (Inheritance (var 0) ugly))"
+        wrong = "(, (Inheritance $a man) (Inheritance $b ugly))"
+        for mode, result in [
+            ("none", f"(frequent-pattern {wrong} 10)"),
+            ("isurp", f"(frequent-with-surprisingness {identifier} {wrong} 10 0.5)"),
+        ]:
+            with self.subTest(mode=mode):
+                self.env["DUMP"] = f"(expanded-conjunct 2 {identifier} 10)\n{result}\n" + COMPLETE
+                proc = self.invoke(mode, max_size=2)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertFalse(self.report()["patterns"])
+
     def test_malformed_dump_and_runner_failures(self):
         self.env["DUMP"] = COMPLETE + "(frequent-pattern invalid 4)"
         self.assertEqual(self.invoke().returncode, 1)
@@ -220,9 +239,34 @@ if os.environ.get('FAIL'):
         self.assertEqual(self.report()["status"], "failed")
         self.assertIn("MORK_BIN", self.report()["errors"][0])
 
+    def test_missing_module_is_named_before_execution(self):
+        partial = self.work / "scripts"
+        partial.mkdir()
+        shutil.copy2(CLI, partial)
+        shutil.copy2(CLI.with_name("run-metta.sh"), partial)
+        proc = subprocess.run([partial / CLI.name, "--dataset", SAMPLE, "--mode", "none",
+                               "--min-support", "5", "--max-size", "3", "--output", self.output],
+                              cwd=self.work, env=self.env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("src/common-utils/utils.metta", self.report()["errors"][0])
+        self.assertFalse((self.work / "invocation").exists())
+
 
 @unittest.skipUnless(Path(MORK).is_file() and os.access(MORK, os.X_OK), "extended MORK unavailable")
 class RuntimeTests(Command):
+    def setUp(self):
+        super().setUp()
+        # invoke() runs in a different directory from the test process.
+        self.env["MORK_BIN"] = str(Path(MORK).resolve())
+
+    def test_nested_terms_and_symbol_boundaries(self):
+        source = self.work / "nested.metta"
+        source.write_text("(P (Person A) a;b)\n(P (Person B) a;b)\n")
+        proc = self.invoke(dataset=source, predicate="P", max_size=1, min_support=2)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn({"pattern": "(, (P (Person $a) a;b))", "support": 2},
+                      self.report()["patterns"])
+
     def test_modes_against_public_fixture_expectations(self):
         for mode in API["MODES"]:
             with self.subTest(mode=mode):

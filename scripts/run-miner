@@ -72,8 +72,9 @@ def arguments():
     return parser, args
 
 
-# Lex individual tokens only. The stack handles nested and multiline expressions.
-TOKEN = re.compile(r';.*|"(?:[^"\\]|\\.)*"|[()]|[^\s()";]+|"')
+# Match MORK's bytestring parser. Quotes and semicolons are special only
+# at the start of a token. Parentheses and ASCII whitespace end a symbol.
+TOKEN = re.compile(r';.*|"(?:[^"\\]|\\.)*"|[()]|[^ \t\n()";][^ \t\n()]*|"')
 
 
 def expressions(lines, *, dump=False):
@@ -129,8 +130,11 @@ def dataset(path, predicate):
 
 
 def case_text(args):
-    modules = BASE + MODES[args.mode]
-    aux = "\n".join(f";; TEST-AUX src/{name}.metta" for name in modules)
+    modules = [f"src/{name}.metta" for name in BASE + MODES[args.mode]]
+    for module in modules:
+        if not (ROOT / module).is_file():
+            raise FileNotFoundError(f"missing MM2 module: {module}")
+    aux = "\n".join(f";; TEST-AUX {module}" for module in modules)
     root = f"({args.predicate} $x $y)"
     # s940 collects public records. The later count also checks that the
     # integrated miner materialized the entire snapshot, even for zero hits.
@@ -157,9 +161,24 @@ class Incomplete(Exception):
     pass
 
 
+def pattern_id(pattern):
+    """Recover the canonical ID from the public comma pattern in first-use order."""
+    variables = {}
+
+    def index(term):
+        if isinstance(term, tuple):
+            return tuple(map(index, term))
+        if term.startswith("$"):
+            return ("var", variables.setdefault(term, str(len(variables))))
+        return term
+
+    return index(pattern[1:])
+
+
 def results(lines, args, input_count):
     materialized = None
     expanded = set()
+    returned = set()
     records = []
     scored = args.mode != "none"
     for fact in expressions(lines, dump=True):
@@ -174,7 +193,7 @@ def results(lines, args, input_count):
             _, size, identifier, support = fact
             if size != str(args.max_size):
                 raise ValueError("unexpected expanded conjunction size")
-            expanded.add((metta(identifier), int(support)))
+            expanded.add((identifier, int(support)))
         if head not in ("frequent-pattern", "frequent-with-surprisingness"):
             continue
         if scored != (head == "frequent-with-surprisingness"):
@@ -195,6 +214,10 @@ def results(lines, args, input_count):
             raise ValueError("invalid result pattern or clause count")
         if not isinstance(support, str) or not support.isdecimal() or int(support) < args.min_support:
             raise ValueError("invalid support in public result")
+        key = pattern_id(pattern)
+        if scored and identifier != key:
+            raise ValueError("indexed pattern ID does not match the displayed pattern")
+        returned.add((key, int(support)))
         record = {"pattern": metta(pattern), "support": int(support)}
         if scored:
             record.update(pattern_id=metta(identifier), score=score)
@@ -203,8 +226,7 @@ def results(lines, args, input_count):
         raise Incomplete("missing completion marker, check --steps and MORK count-fast support")
     if materialized != str(input_count):
         raise Incomplete(f"expected {input_count} materialized facts, got {materialized}")
-    if (sorted(s for _, s in expanded) != sorted(r["support"] for r in records)
-            or (scored and expanded != {(r["pattern_id"], r["support"]) for r in records})):
+    if expanded != returned or len(returned) != len(records):
         raise Incomplete("final results do not cover the expanded conjunctions")
     return sorted(records, key=lambda r: (r["pattern"], r["support"], r.get("pattern_id", "")))
 

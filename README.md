@@ -86,6 +86,9 @@ use a scoring population of 60 inherited from the
 [PeTTa validation](docs/isurp-old-validation.md#confirmed-fixes). The CLI
 defaults to the number of unique parsed ground facts after unwrapping and
 reports the effective value and its source. An override affects scoring only.
+With support 5 and size 3, both settings give the same 19 patterns and
+supports. The modular ISurp score for the pattern with support 593 changes
+from 0.6913996627318719 at 59 to 0.6965430016863406 at 60.
 
 ### Inputs and options
 
@@ -93,6 +96,7 @@ Use a UTF-8 file of ground triplets with a single predicate. Raw facts such
 as `(Inheritance Abe human)` and wrappers such as
 `(FACT (Inheritance Abe human))` are accepted. Nested terms, multiline
 expressions, single-line quoted strings and semicolon comments are supported.
+As in MORK, a semicolon starts a comment only at the start of a token.
 The CLI snapshots unique raw atoms. The integrated miner creates the
 `FACT` wrappers it needs while expansion matches the raw atoms.
 
@@ -123,8 +127,10 @@ Search cost and numeric limits can make smaller requests impractical.
 
 Each invocation starts a fresh MORK process. After result collection at
 `s940`, a temporary `s999` rule counts materialized input facts. The CLI
-checks that count, pending execution and coverage of final conjunctions.
-This distinguishes an empty result from a step-limited partial dump.
+checks that count, pending execution and the indexed identity and support
+of every final conjunction. MORK can exit successfully with a partial dump.
+Use the report status to determine completion, since a complete run can
+also report exactly the configured step limit.
 Temporary files are cleaned up and the report is replaced atomically.
 An existing regular `.json` output can be replaced even on execution failure.
 
@@ -169,7 +175,7 @@ Example report excerpt using `--db-size 60`. One expected record from
   "runtime": {
     "exit_code": 0,
     "input_facts": 59,
-    "reported_steps": null
+    "reported_steps": 2532
   },
   "status": "success"
 }
