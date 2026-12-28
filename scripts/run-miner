@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Run one integrated MM2 mining case and export its public results."""
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE = (
+    "common-utils/utils", "freq/components/candidate-patterns",
+    "freq/components/iterative-miner", "freq/components/conjunction-expansion-triplet",
+    "freq/frequent-pattern-miner", "miner/pattern-miner", "surp/surp",
+)
+PROBABILITY = tuple("surp/isurp/components/" + name for name in (
+    "bootstrap-partitions", "block-support", "abstractness-sort", "eq-prob",
+    "pro-prob-wout-joint", "ji-prob-est", "do-ji-prob", "emp-prob-pbs",
+))
+MODES = {
+    "none": (),
+    "isurp-old": ("surp/isurp-old",),
+    "isurp": PROBABILITY + ("surp/isurp/isurp",),
+    "jsd": PROBABILITY + (
+        "surp/truth-values/est/truth-value-defs", "surp/truth-values/est/beta-distribution",
+        "surp/truth-values/est/average-tv", "surp/truth-values/emp/emp-tv",
+        "surp/truth-values/emp/block-tv", "surp/truth-values/est/pro-tv-wout-joint",
+        "surp/truth-values/est/ji-tv-est", "surp/truth-values/est/do-ji-tv-est",
+        "surp/truth-values/est/est-tv", "surp/jsd/beta-cdf", "surp/jsd/average-cdf",
+        "surp/jsd/kld", "surp/jsd/do-jsd", "surp/jsd/jsd-surprisingness",
+    ),
+}
+
+
+def positive(value):
+    if not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= 2**31 - 1:
+        raise argparse.ArgumentTypeError("expected an integer from 1 to 2147483647")
+    return int(value)
+
+
+def arguments():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--dataset", required=True, help="UTF-8 MeTTa ground triplets")
+    parser.add_argument("--min-support", required=True, type=positive)
+    parser.add_argument("--max-size", required=True, type=positive, help="exact final clause count")
+    parser.add_argument("--mode", required=True, choices=MODES)
+    parser.add_argument("--output", required=True, type=Path, help="JSON report path")
+    parser.add_argument("--predicate", "--root-predicate", default="Inheritance")
+    parser.add_argument("--support-mode", choices=("cached", "uncached"), default="cached")
+    parser.add_argument("--normalization", type=str.upper, choices=("TRUE", "FALSE"), default="TRUE")
+    parser.add_argument("--steps", type=positive, default=100000)
+    parser.add_argument("--db-size", type=positive, help="override the scoring population size")
+    args = parser.parse_args()
+    if args.mode == "isurp-old" and args.max_size != 3:
+        parser.error("isurp-old requires --max-size 3 (three-clause interval rule)")
+    # MORK arities fit in six bits. The final pattern includes a comma,
+    # and six distinct clauses generate 202 nontrivial scoring partitions.
+    if args.max_size > 62:
+        parser.error("the final comma expression can have at most 62 clauses")
+    if args.mode != "none" and not 2 <= args.max_size <= 5:
+        parser.error("scoring requires 2 to 5 clauses for the partition list")
+    if (not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.:-]{0,62}", args.predicate)
+            or args.predicate in {"INPUT", "FACT", "DEF", "exec", "var", "pattern", "db-fact",
+                                  "support-cache", "frequent-pattern", "frequent-with-surprisingness",
+                                  "expanded-conjunct", "mm2-cli-complete", "run-pattern-miner",
+                                  "run-frequent-miner", "run-iterative-miner", "do-surp"}):
+        parser.error("invalid or reserved --predicate")
+    return parser, args
+
+
+# Lex individual tokens only. The stack handles nested and multiline expressions.
+TOKEN = re.compile(r';.*|"(?:[^"\\]|\\.)*"|[()]|[^\s()";]+|"')
+
+
+def expressions(lines, *, dump=False):
+    stack = []
+    for number, line in enumerate(lines, 1):
+        for token in TOKEN.findall(line):
+            if token.startswith(";"):
+                break
+            if token == "(":
+                stack.append([])
+            elif token == ")" and stack:
+                expr = tuple(stack.pop())
+                if stack:
+                    stack[-1].append(expr)
+                else:
+                    yield expr
+            elif token in (")", '"') or (not stack and not dump):
+                raise ValueError(f"unexpected token {token!r} on line {number}")
+            elif stack:  # The atomspace dump can also contain unrelated bare symbols.
+                stack[-1].append(token)
+    if stack:
+        raise ValueError("unterminated expression")
+
+
+def metta(expr):
+    if isinstance(expr, str):
+        return expr
+    return "(" + " ".join(map(metta, expr)) + ")"
+
+
+def ground(term):
+    if isinstance(term, str):
+        return not term.startswith("$") and len(term.encode()) <= 63 and "\0" not in term
+    return (0 < len(term) <= 63 and isinstance(term[0], str) and term[0] != "var"
+            and all(map(ground, term)))
+
+
+def dataset(path, predicate):
+    # The iterative miner creates FACT wrappers. Expansion needs the raw atoms.
+    facts = set()
+    if not path.is_file():
+        raise ValueError(f"dataset is not a file: {path}")
+    with path.open(encoding="utf-8") as source:
+        for index, fact in enumerate(expressions(source), 1):
+            if len(fact) == 2 and fact[0] == "FACT" and isinstance(fact[1], tuple):
+                fact = fact[1]
+            if len(fact) != 3 or fact[0] != predicate or not ground(fact):
+                raise ValueError(f"fact {index}: expected a ground ({predicate} subject object) triplet")
+            facts.add(metta(fact))
+    if not facts:
+        raise ValueError("empty dataset")
+    return facts
+
+
+def case_text(args):
+    modules = BASE + MODES[args.mode]
+    aux = "\n".join(f";; TEST-AUX src/{name}.metta" for name in modules)
+    root = f"({args.predicate} $x $y)"
+    # s940 collects public records. The later count also checks that the
+    # integrated miner materialized the entire snapshot, even for zero hits.
+    return f"""{aux}
+;; TEST-STEPS {args.steps}
+(INPUT DB db)
+(INPUT DB-SIZE {args.db_size})
+(INPUT NORMALIZATION {args.normalization})
+(INPUT MIN-SUPPORT {args.min_support})
+(INPUT MAX-SIZE {args.max_size})
+(INPUT SUPPORT-MODE {args.support_mode})
+(INPUT SURP-MODE {args.mode})
+(run-pattern-miner {root})
+(exec (freq f000 call-pattern-miner)
+  (, (run-pattern-miner {root}) (DEF pattern-miner-fn $p $t))
+  (O (+ (exec (freq f001 run-pattern-miner) $p $t))))
+(exec (surp s999 cli-complete)
+  (, (FACT {root}))
+  (O (count-fast (mm2-cli-complete $count) $count)))
+"""
+
+
+class Incomplete(Exception):
+    pass
+
+
+def results(lines, args, input_count):
+    materialized = None
+    expanded = set()
+    records = []
+    scored = args.mode != "none"
+    for fact in expressions(lines, dump=True):
+        if not fact:
+            continue
+        head = fact[0]
+        if head == "mm2-cli-complete":
+            _, materialized = fact
+        if head in ("exec", "run-pattern-miner", "do-surp"):
+            raise Incomplete("pending MM2 execution, try increasing --steps")
+        if head == "expanded-conjunct":
+            _, size, identifier, support = fact
+            if size != str(args.max_size):
+                raise ValueError("unexpected expanded conjunction size")
+            expanded.add((metta(identifier), int(support)))
+        if head not in ("frequent-pattern", "frequent-with-surprisingness"):
+            continue
+        if scored != (head == "frequent-with-surprisingness"):
+            raise ValueError("unexpected result type for mining mode")
+        if scored:
+            _, identifier, pattern, support, score = fact
+            if not isinstance(identifier, tuple) or len(identifier) != args.max_size:
+                raise ValueError("invalid indexed pattern")
+            score = float(score)
+            if not math.isfinite(score):
+                raise ValueError("non-finite surprisingness score")
+        else:
+            _, pattern, support = fact
+        if (not isinstance(pattern, tuple) or pattern[:1] != (",",)
+                or len(pattern) != args.max_size + 1
+                or not all(isinstance(c, tuple) and len(c) == 3 and c[0] == args.predicate
+                           for c in pattern[1:])):
+            raise ValueError("invalid result pattern or clause count")
+        if not isinstance(support, str) or not support.isdecimal() or int(support) < args.min_support:
+            raise ValueError("invalid support in public result")
+        record = {"pattern": metta(pattern), "support": int(support)}
+        if scored:
+            record.update(pattern_id=metta(identifier), score=score)
+        records.append(record)
+    if materialized is None:
+        raise Incomplete("missing completion marker, check --steps and MORK count-fast support")
+    if materialized != str(input_count):
+        raise Incomplete(f"expected {input_count} materialized facts, got {materialized}")
+    if (sorted(s for _, s in expanded) != sorted(r["support"] for r in records)
+            or (scored and expanded != {(r["pattern_id"], r["support"]) for r in records})):
+        raise Incomplete("final results do not cover the expanded conjunctions")
+    return sorted(records, key=lambda r: (r["pattern"], r["support"], r.get("pattern_id", "")))
+
+
+def execute(args, facts, runtime):
+    with tempfile.TemporaryDirectory(prefix="mm2-miner-") as tmp:
+        case = Path(tmp) / "run.metta"
+        dump = Path(tmp) / "output.metta"
+        # Embed only the validated snapshot. Input paths never become directives.
+        with case.open("w", encoding="utf-8") as stream:
+            stream.write(case_text(args))
+            for fact in sorted(facts):
+                print(fact, file=stream)
+        proc = subprocess.run([ROOT / "scripts/run-metta.sh", case, dump],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              encoding="utf-8", errors="replace")
+        runtime["exit_code"] = proc.returncode
+        for line in proc.stdout.splitlines():
+            fields = line.split()
+            if fields[:1] == ["executing"] and fields[2:3] == ["steps"] and fields[1].isdigit():
+                runtime["reported_steps"] = int(fields[1])
+        if proc.returncode:
+            raise RuntimeError(f"runner exited {proc.returncode}: {proc.stdout.strip()[-2000:]}")
+        if not dump.is_file():
+            raise Incomplete("MORK did not write an atomspace dump")
+        with dump.open(encoding="utf-8") as stream:
+            return results(stream, args, len(facts))
+
+
+def main():
+    parser, args = arguments()
+    output = args.output
+    source = Path(args.dataset)
+    try:
+        if output.is_symlink() or (output.exists() and
+                (not output.is_file() or output.samefile(source) or output.suffix.lower() != ".json")):
+            parser.error("refusing to overwrite the input, a symlink or a non-JSON path")
+        facts = dataset(source, args.predicate)
+        size_source = "override" if args.db_size else "unique_ground_facts"
+        args.db_size = args.db_size or len(facts)
+        if args.mode == "isurp-old":
+            n = args.db_size
+            if n < 3 or n * (n - 1) * (n - 2) >= 2**63:
+                parser.error("DB-SIZE is outside the legacy three-clause counting range")
+        if args.mode in ("isurp", "jsd") and args.db_size ** args.max_size >= 2**63:
+            parser.error("DB-SIZE raised to --max-size exceeds the signed 64-bit range")
+        if args.mode != "none" and size_source != "override":
+            print(f"Using DB-SIZE {args.db_size} from unique facts. "
+                  "Use --db-size to reproduce a different scoring population.", file=sys.stderr)
+    except (ValueError, OSError, RecursionError) as error:
+        parser.error(str(error))
+
+    config = vars(args).copy()
+    del config["output"]
+    config["db_size_source"] = size_source
+    runtime = {"input_facts": len(facts), "exit_code": None, "reported_steps": None}
+    report = {"config": config, "runtime": runtime, "patterns": [], "errors": []}
+    try:
+        with tempfile.TemporaryDirectory(dir=output.parent, prefix=".mm2-") as tmp:
+            try:
+                report["patterns"] = execute(args, facts, runtime)
+                report["status"] = "success"
+            except (OSError, ValueError, TypeError, RuntimeError, Incomplete) as error:
+                report["status"] = "incomplete" if isinstance(error, Incomplete) else "failed"
+                report["errors"].append(str(error))
+                print(f"run-miner: {error}", file=sys.stderr)
+            staged = Path(tmp) / "report.json"
+            staged.write_text(json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n",
+                              encoding="utf-8")
+            os.replace(staged, output)
+    except OSError as error:
+        parser.error(f"cannot write {output}: {error}")
+    return {"success": 0, "failed": 1, "incomplete": 3}[report["status"]]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

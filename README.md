@@ -49,6 +49,8 @@ src/
       truth-values/          Truth-value tests
 
 scripts/
+  run-miner                  Integrated mining CLI and JSON export
+  run-metta.sh               Run a prepared MM2 case
   run-tests.sh               Test runner for *-test.metta files
   setup-mork-mm2-deps.sh     Wires MM2 helper and stdlib code into MORK
 
@@ -61,8 +63,127 @@ scripts/
 This project expects a MORK build with the local [`MM2-Helper`](https://github.com/iCog-Labs-Dev/MM2-Helper) extensions and
 [`mm2-stdlib`](https://github.com/tezena/mm2-stdlib) helpers available.
 
+## Run the integrated miner
+
+Use Python 3.8+ and the extended MORK build above. The CLI uses only the
+Python standard library. It calls `scripts/run-metta.sh`, which checks
+`MORK_BIN`, then `mork` on `PATH`, then `../MORK/target/release/mork`
+relative to the repository. The [CI workflow](.github/workflows/tests.yml)
+shows how to prepare the extended build.
+
+```sh
+./scripts/run-miner \
+  --dataset data/ugly-sodaDrinker.metta \
+  --min-support 5 \
+  --max-size 3 \
+  --mode isurp \
+  --output results.json
+```
+
+**Reproducing the reference scores** requires adding `--db-size 60` to this
+command. The checked-in sample has 59 unique facts. The integration fixtures
+use a scoring population of 60 inherited from the
+[PeTTa validation](docs/isurp-old-validation.md#confirmed-fixes). The CLI
+defaults to the number of unique parsed ground facts after unwrapping and
+reports the effective value and its source. An override affects scoring only.
+
+### Inputs and options
+
+Use a UTF-8 file of ground triplets with a single predicate. Raw facts such
+as `(Inheritance Abe human)` and wrappers such as
+`(FACT (Inheritance Abe human))` are accepted. Nested terms, multiline
+expressions, single-line quoted strings and semicolon comments are supported.
+The CLI snapshots unique raw atoms. The integrated miner creates the
+`FACT` wrappers it needs while expansion matches the raw atoms.
+
+Use a separate dataset for each predicate. Variables, indexed `(var ...)`
+terms, empty terms, executable cases, configuration facts and other arities
+are rejected. Use domain predicates distinct from MM2 control and internal
+fact names. Atoms must fit MORK's 63-byte symbol limit.
+
+| Argument | Meaning |
+| --- | --- |
+| `--dataset`, `--output` | Required paths relative to the caller or absolute. Use an existing output directory. |
+| `--min-support` | Required positive integer match count. Conjunction support can exceed the database size. |
+| `--max-size` | Required **exact** final clause count. Smaller frequent patterns remain internal. |
+| `--mode` | Required. Use `none` for frequency only, `isurp-old` for legacy ISurp, `isurp` for modular ISurp or `jsd` for Jensen–Shannon divergence. |
+| `--predicate` or `--root-predicate` | Root relation, default `Inheritance`. The CLI supplies both variables. |
+| `--support-mode` | `cached` (default) or `uncached`. |
+| `--normalization` | `TRUE` (default) or `FALSE`. Applies to the two ISurp modes. |
+| `--db-size` | Optional positive scoring population override. |
+| `--steps` | Positive MORK step limit, default `100000`. Includes the final completion check. |
+
+The legacy interval rule requires size 3. For modular ISurp and JSD the CLI
+accepts sizes 2–5. Six distinct clauses would produce 202 nontrivial
+partitions, beyond MORK's 63-element tuple limit. Frequency-only output can
+encode up to 62 clauses plus the comma. These bounds concern representation.
+Search cost and numeric limits can make smaller requests impractical.
+
+### JSON reports and exit codes
+
+Each invocation starts a fresh MORK process. After result collection at
+`s940`, a temporary `s999` rule counts materialized input facts. The CLI
+checks that count, pending execution and coverage of final conjunctions.
+This distinguishes an empty result from a step-limited partial dump.
+Temporary files are cleaned up and the report is replaced atomically.
+An existing regular `.json` output can be replaced even on execution failure.
+
+| Exit | Status | Meaning |
+| --- | --- | --- |
+| 0 | `success` | Complete run, possibly with zero patterns |
+| 1 | `failed` | Runner failure, missing dependency or malformed results |
+| 2 | Usage or file error | Diagnostic on stderr, no new report |
+| 3 | `incomplete` | Check the error, step budget and extended MORK build |
+
+Failed and incomplete reports contain errors and an empty pattern list.
+Patterns are sorted, and MeTTa expressions and indexed IDs are preserved as
+strings. Frequency-only records omit `pattern_id` and `score`. The step
+count is null when the runner does not report it.
+
+Example report excerpt using `--db-size 60`. One expected record from
+[`freq-isurp-test.metta`](src/miner/tests/freq-isurp-test.metta) is shown.
+
+```json
+{
+  "config": {
+    "dataset": "data/ugly-sodaDrinker.metta",
+    "db_size": 60,
+    "db_size_source": "override",
+    "max_size": 3,
+    "min_support": 5,
+    "mode": "isurp",
+    "normalization": "TRUE",
+    "predicate": "Inheritance",
+    "steps": 100000,
+    "support_mode": "cached"
+  },
+  "errors": [],
+  "patterns": [
+    {
+      "pattern": "(, (Inheritance $a man) (Inheritance $a ugly) (Inheritance $a sodaDrinker))",
+      "pattern_id": "((Inheritance (var 0) man) (Inheritance (var 0) ugly) (Inheritance (var 0) sodaDrinker))",
+      "score": 0.8333333333333334,
+      "support": 5
+    }
+  ],
+  "runtime": {
+    "exit_code": 0,
+    "input_facts": 59,
+    "reported_steps": null
+  },
+  "status": "success"
+}
+```
 
 ## Running Tests
+
+Run CLI tests from the repository root. The real-runtime tests skip when
+the MORK executable cannot be located. The remaining tests use Python and
+the existing Bash runner with a stand-in executable.
+
+```sh
+python3 -B -m unittest discover -s tests -v
+```
 
 Run all test cases:
 
