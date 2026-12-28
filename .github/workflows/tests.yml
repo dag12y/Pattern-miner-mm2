@@ -100,6 +100,12 @@ jobs:
           MORK_BIN: ${{ github.workspace }}/MORK/target/release/mork
         run: scripts/run-tests.sh
 
+      - name: Run miner CLI tests
+        working-directory: hyperon-miner-mm2
+        env:
+          MORK_BIN: ${{ github.workspace }}/MORK/target/release/mork
+        run: python3 -B -m unittest discover -s tests -v
+
       - name: Upload test output
         if: always()
         uses: actions/upload-artifact@v4
