@@ -64,10 +64,7 @@ def arguments():
     if args.mode != "none" and not 2 <= args.max_size <= 5:
         parser.error("scoring requires 2 to 5 clauses for the partition list")
     if (not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.:-]{0,62}", args.predicate)
-            or args.predicate in {"INPUT", "FACT", "DEF", "exec", "var", "pattern", "db-fact",
-                                  "support-cache", "frequent-pattern", "frequent-with-surprisingness",
-                                  "expanded-conjunct", "mm2-cli-complete", "run-pattern-miner",
-                                  "run-frequent-miner", "run-iterative-miner", "do-surp"}):
+            or args.predicate in {"db-fact", "mm2-cli-complete"}):
         parser.error("invalid or reserved --predicate")
     return parser, args
 
@@ -129,11 +126,40 @@ def dataset(path, predicate):
     return facts
 
 
+def variable_slots(term):
+    # Abstraction can replace the whole term or recurse into its arguments.
+    # Operators stay fixed, and a nullary term can still bind one variable.
+    if isinstance(term, str) or len(term) == 1:
+        return 1
+    return sum(map(variable_slots, term[1:]))
+
+
+def check_scoring_powers(facts, size, population):
+    # Each supported clause matches a fact. Splitting a partition into
+    # singleton blocks maximizes sum(blocks_per_variable - 1) in eq-prob.
+    # After the first clause, each clause can repeat at most width variables.
+    width = max(map(variable_slots, expressions(facts)))
+    exponent = max(size, (size - 1) * width)
+    if population > 1 and (exponent >= 63 or population ** exponent >= 2**63):
+        raise ValueError(f"DB-SIZE {population} raised to the scoring exponent bound "
+                         f"{exponent} exceeds the signed 64-bit range")
+
+
+def uses_symbol(expr, symbol):
+    # Helpers can receive output relation names as arguments, not just heads.
+    if isinstance(expr, str):
+        return expr == symbol
+    return any(uses_symbol(child, symbol) for child in expr)
+
+
 def case_text(args):
     modules = [f"src/{name}.metta" for name in BASE + MODES[args.mode]]
     for module in modules:
         if not (ROOT / module).is_file():
             raise FileNotFoundError(f"missing MM2 module: {module}")
+        with (ROOT / module).open(encoding="utf-8") as source:
+            if any(uses_symbol(expr, args.predicate) for expr in expressions(source, dump=True)):
+                raise argparse.ArgumentTypeError(f"reserved --predicate {args.predicate!r} in {module}")
     aux = "\n".join(f";; TEST-AUX {module}" for module in modules)
     root = f"({args.predicate} $x $y)"
     # s940 collects public records. The later count also checks that the
@@ -261,9 +287,11 @@ def main():
     output = args.output
     source = Path(args.dataset)
     try:
+        if output.suffix.lower() != ".json":
+            parser.error("--output must have a .json extension")
         if output.is_symlink() or (output.exists() and
-                (not output.is_file() or output.samefile(source) or output.suffix.lower() != ".json")):
-            parser.error("refusing to overwrite the input, a symlink or a non-JSON path")
+                (not output.is_file() or output.samefile(source))):
+            parser.error("refusing to overwrite the input, a symlink or a non-regular file")
         facts = dataset(source, args.predicate)
         size_source = "override" if args.db_size else "unique_ground_facts"
         args.db_size = args.db_size or len(facts)
@@ -271,8 +299,8 @@ def main():
             n = args.db_size
             if n < 3 or n * (n - 1) * (n - 2) >= 2**63:
                 parser.error("DB-SIZE is outside the legacy three-clause counting range")
-        if args.mode in ("isurp", "jsd") and args.db_size ** args.max_size >= 2**63:
-            parser.error("DB-SIZE raised to --max-size exceeds the signed 64-bit range")
+        if args.mode in ("isurp", "jsd"):
+            check_scoring_powers(facts, args.max_size, args.db_size)
         if args.mode != "none" and size_source != "override":
             print(f"Using DB-SIZE {args.db_size} from unique facts. "
                   "Use --db-size to reproduce a different scoring population.", file=sys.stderr)
@@ -297,6 +325,8 @@ def main():
             staged.write_text(json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n",
                               encoding="utf-8")
             os.replace(staged, output)
+    except argparse.ArgumentTypeError as error:
+        parser.error(str(error))
     except OSError as error:
         parser.error(f"cannot write {output}: {error}")
     return {"success": 0, "failed": 1, "incomplete": 3}[report["status"]]

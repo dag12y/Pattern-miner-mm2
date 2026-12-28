@@ -15,6 +15,8 @@ API = runpy.run_path(str(CLI))
 SAMPLE = ROOT / "data/ugly-sodaDrinker.metta"
 FIXTURES = ROOT / "src/miner/tests"
 COMPLETE = "(mm2-cli-complete 59)\n"
+NESTED = "".join(f"(P ({op} a b c) {obj})\n" for op in "fgh" for obj in "xy")
+GRID = "".join(f"(P s{s} o{o})\n" for s in (1, 2) for o in (1, 2))
 MORK = (os.getenv("MORK_BIN") or shutil.which("mork")
         or ROOT.parent / "MORK/target/release/mork")
 
@@ -153,6 +155,49 @@ if os.environ.get('FAIL'):
         self.assertFalse((self.work / "invocation").exists())
         self.assertEqual(original.read_text(), "(Inheritance A B)")
 
+    def test_scoring_power_limits(self):
+        path = self.work / "nested.metta"
+        path.write_text(NESTED)
+        for mode in ("isurp", "jsd"):
+            for n in (235, 255, 256, 257):
+                with self.subTest(mode=mode, n=n):
+                    proc = self.invoke(mode, path, predicate="P", min_support=1, db_size=n)
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertIn("DB-SIZE", proc.stderr)
+        # The same bound applies to the inferred size and recursively nested terms.
+        path.write_text("".join(f"(FACT (P (f (g a b) c) x{i}))\n" for i in range(235)))
+        self.assertEqual(self.invoke("jsd", path, predicate="P").returncode, 2)
+        self.assertFalse((self.work / "invocation").exists())
+        self.assertFalse(self.output.exists())
+        # Flat triplets at size 3 only require exponent 4.
+        self.assertEqual(self.invoke("isurp", db_size=256).returncode, 0)
+
+    def test_internal_predicates_rejected_before_execution(self):
+        path = self.work / "grid.metta"
+        for mode, predicate in [("isurp", "partition"), ("isurp", "isurp-pattern"),
+                                ("none", "run-frequent-pattern-miner"), ("jsd", "do-jsd-request"),
+                                ("none", "mm2-cli-complete")]:
+            with self.subTest(mode=mode, predicate=predicate):
+                path.write_text(GRID.replace("P", predicate))
+                proc = self.invoke(mode, path, predicate=predicate, min_support=2, max_size=2)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("reserved", proc.stderr)
+        self.assertFalse((self.work / "invocation").exists())
+        self.assertFalse(self.output.exists())
+
+    def test_output_suffix_before_creation_and_replacement(self):
+        path = self.work / "report.txt"
+        self.assertEqual(self.invoke(output=path).returncode, 2)
+        self.assertFalse(path.exists())
+        path.write_text("original")
+        self.assertEqual(self.invoke(output=path).returncode, 2)
+        self.assertEqual(path.read_text(), "original")
+        self.assertFalse((self.work / "invocation").exists())
+        self.assertEqual(self.invoke().returncode, 0)
+        self.output.write_text("old")
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual(self.report()["status"], "success")
+
     def test_nested_scored_results_order_and_precision(self):
         def record(name):
             ident = f'((P (Person (var 0)) {name}) (P (var 0) "a (b)"))'
@@ -266,6 +311,36 @@ class RuntimeTests(Command):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn({"pattern": "(, (P (Person $a) a;b))", "support": 2},
                       self.report()["patterns"])
+
+    def test_nested_scoring_at_last_safe_population(self):
+        path = self.work / "nested.metta"
+        path.write_text(NESTED)
+        target = "(, (P (f $a $b $c) $d) (P (g $a $b $c) $d) (P (h $a $b $c) $d))"
+        for mode, score in (("isurp", 0.9999999993329374), ("jsd", 0.7520396298725793)):
+            with self.subTest(mode=mode):
+                proc = self.invoke(mode, path, predicate="P", min_support=1, db_size=234)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                records = {r["pattern"]: r for r in self.report()["patterns"]}
+                self.assertEqual(records[target]["support"], 2)
+                self.assertAlmostEqual(records[target]["score"], score, places=12)
+
+    def test_safe_predicate_renaming_preserves_scores(self):
+        path = self.work / "grid.metta"
+
+        def mine(predicate):
+            path.write_text(GRID.replace("P", predicate))
+            proc = self.invoke("isurp", path, predicate=predicate, min_support=2, max_size=2)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            rows = self.report()["patterns"]
+            for row in rows:
+                for key in ("pattern", "pattern_id"):
+                    row[key] = row[key].replace(f"({predicate} ", "(P ")
+            return rows
+
+        baseline = mine("P")
+        self.assertEqual(len(baseline), 8)
+        self.assertEqual((baseline[0]["support"], baseline[0]["score"]), (8, 0.5))
+        self.assertEqual(mine("SAFE"), baseline)
 
     def test_modes_against_public_fixture_expectations(self):
         for mode in API["MODES"]:

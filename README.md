@@ -102,12 +102,18 @@ The CLI snapshots unique raw atoms. The integrated miner creates the
 
 Use a separate dataset for each predicate. Variables, indexed `(var ...)`
 terms, empty terms, executable cases, configuration facts and other arities
-are rejected. Use domain predicates distinct from MM2 control and internal
-fact names. Atoms must fit MORK's 63-byte symbol limit.
+are rejected. Atoms must fit MORK's 63-byte symbol limit.
+
+Raw facts share an atomspace with the miner. Choose a fresh root predicate
+such as `Inheritance` or `P`. The CLI reserves `db-fact`, `mm2-cli-complete`
+and symbols used in the loaded modules' expressions, including names passed
+to helpers as arguments. This conservative check depends on the selected mode.
+For example, `partition` and `isurp-pattern` would corrupt modular ISurp
+scores. Rename the root in the dataset and pass the same name to `--predicate`.
 
 | Argument | Meaning |
 | --- | --- |
-| `--dataset`, `--output` | Required paths relative to the caller or absolute. Use an existing output directory. |
+| `--dataset`, `--output` | Required paths relative to the caller or absolute. Use an existing output directory and a `.json` extension (case-insensitive) for both new and existing reports. |
 | `--min-support` | Required positive integer match count. Conjunction support can exceed the database size. |
 | `--max-size` | Required **exact** final clause count. Smaller frequent patterns remain internal. |
 | `--mode` | Required. Use `none` for frequency only, `isurp-old` for legacy ISurp, `isurp` for modular ISurp or `jsd` for Jensen–Shannon divergence. |
@@ -122,6 +128,19 @@ accepts sizes 2–5. Six distinct clauses would produce 202 nontrivial
 partitions, beyond MORK's 63-element tuple limit. Frequency-only output can
 encode up to 62 clauses plus the comma. These bounds concern representation.
 Search cost and numeric limits can make smaller requests impractical.
+
+Modular ISurp and JSD compute powers of the scoring population using signed
+64-bit integers. For `k` clauses, the CLI requires
+`DB-SIZE ** max(k, (k - 1) * w) < 2**63` for both inferred and explicit
+populations. Here `w` is the largest number of argument leaves in any fact,
+excluding operators and counting a nullary term as one leaf. The first
+exponent covers pattern and block sizes. Each clause after the first can
+repeat at most `w` variables in the equality correction.
+
+For example, `(P (f a b c) x)` has four leaves. At size 3 the exponent
+can reach 8, so 234 is safe and 235 is too large. Flat triplets at size 3
+allow larger populations. This check can reject a run even when its eventual
+patterns would use fewer shared variables.
 
 ### JSON reports and exit codes
 
